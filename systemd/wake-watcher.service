@@ -1,12 +1,13 @@
 [Unit]
 Description=Camera-based Wake-on-Approach Watcher
-After=plasma-workspace.target
+After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /home/alex/.local/bin/wake-watcher.py
+ExecStart=/usr/bin/python3 %h/.local/bin/wake-watcher.py
 Restart=always
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

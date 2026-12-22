@@ -13,7 +13,7 @@ if [ "$LOCKED" = "true" ]; then
     exit 0
 fi
 
-/home/alex/.local/bin/check-presence.py
+"$(dirname "$0")/check-presence.py"
 EXIT_CODE=$?
 
 # If face is missing (Exit 1), lock and drop display into DPMS sleep

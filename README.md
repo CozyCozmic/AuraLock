@@ -29,8 +29,8 @@ The system combines **Intel ISH / YuNet CNN face detection**, **DPMS display pow
 
 1. Clone this repository:
    ```bash
-   git clone [https://github.com/NotCozmic/linux-zero-touch-lock.git](https://github.com/NotCozmic/linux-zero-touch-lock.git)
-   cd linux-zero-touch-lock
+   git clone https://github.com/CozyCozmic/AuraLock.git
+   cd AuraLock
    ```
 
 2. Run the automated installer:
@@ -44,6 +44,27 @@ The system combines **Intel ISH / YuNet CNN face detection**, **DPMS display pow
    sudo usermod -aG input $USER
    ```
    *(Log out and log back in for group changes to take effect).*
+
+### IR camera never sees your face
+
+If LinuxCamPAM logs `Camera ir NO_FACE_DETECTED` while the RGB camera matches, the IR emitter is probably off. Try `linux-enable-ir-emitter configure` first.
+
+On the IdeaPad Pro 5 16IMH9 (Chicony `04f2:b7e8`) that tool (7.0.0) tries the right setting but reports a failure. The setting lights the emitter on every other frame, which LinuxCamPAM handles. Save this as `~/.config/linux-enable-ir-emitter.toml`, using your own IR camera's path from `/dev/v4l/by-path/`:
+
+```toml
+[["/dev/v4l/by-path/pci-0000:00:14.0-usb-0:8:1.2-video-index0".savelist]]
+unit = 14
+selector = 6
+control = [1, 3, 2, 0, 0, 0, 0, 0, 0]
+```
+
+These values are for this camera only. Do not write them to a different model. LinuxCamPAM runs as root and needs its own copy:
+
+```bash
+sudo install -Dm600 ~/.config/linux-enable-ir-emitter.toml /root/.config/linux-enable-ir-emitter.toml
+sudo systemctl restart linuxcampam
+linuxcampam test $USER
+```
 
 ---
 
