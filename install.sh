@@ -33,8 +33,9 @@ cp systemd/wake-watcher.service ~/.config/systemd/user/
 # 5. Reload and enable services
 echo "[+] Enabling and starting services..."
 systemctl --user daemon-reload
-systemctl --user enable --now walkaway-idle.service
-systemctl --user enable --now wake-watcher.service
+# reenable drops links left by older versions; restart loads the updated scripts
+systemctl --user reenable walkaway-idle.service wake-watcher.service
+systemctl --user restart walkaway-idle.service wake-watcher.service
 
 echo "=== Installation Complete! ==="
 echo "Services are now active and running. Ensure you belong to the input group for ydotool:"
