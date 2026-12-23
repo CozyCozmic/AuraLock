@@ -1,0 +1,216 @@
+diff --git a/include/constants.hpp b/include/constants.hpp
+index b360de7..72c3cbe 100644
+--- a/include/constants.hpp
++++ b/include/constants.hpp
+@@ -34,6 +34,17 @@ inline constexpr int MAX_AVERAGE_FRAMES = 15;
+ inline constexpr int IR_TRIGGER_DELAY_MS = 200;
+ inline constexpr int CAPTURE_RETRY_DELAY_S = 1;
+ 
++// Verification capture. IR needs no exposure settling, only a steady strobe.
++inline constexpr int IR_VERIFY_SKIP_FRAMES = 2;   // the first lit frame is brighter
++inline constexpr int IR_VERIFY_BURSTS = 3;
++// Color exposure counts as settled after this many small steps in a usable range.
++inline constexpr int RGB_STEADY_STEPS = 2;
++// Extra frames while the picture is still getting brighter, about 0.5 s at 10 fps.
++inline constexpr int RGB_EXTRA_FRAMES = 5;
++inline constexpr double RGB_STEADY_CHANGE = 0.02;
++inline constexpr double RGB_STEADY_MIN = 40.0;
++inline constexpr double RGB_STEADY_MAX = 180.0;
++
+ // HDR Constants
+ inline constexpr int HDR_EXPOSURE_1 = 50;
+ inline constexpr int HDR_EXPOSURE_2 = 150;
+diff --git a/src/service/camera.cpp b/src/service/camera.cpp
+index 6cfa35a..68e3f2b 100644
+--- a/src/service/camera.cpp
++++ b/src/service/camera.cpp
+@@ -5,6 +5,7 @@
+ #include "utils.hpp"
+ #include "../common/device_validator.hpp"
+ #include <array>
++#include <cmath>
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <linux/videodev2.h>
+@@ -210,7 +211,7 @@ std::unique_ptr<ICameraSession> Camera::createSession() const {
+   return std::make_unique<DefaultCameraSession>();
+ }
+ 
+-bool Camera::openAndWarmup(ICameraSession &session) {
++bool Camera::openAndWarmup(ICameraSession &session, bool settle_ir) {
+   // Open camera FIRST, then trigger IR emitter
+   // IR state resets when camera device is released, so we must keep it open
+   for (int attempt = 0; attempt < linuxcampam::CAPTURE_RETRY_ATTEMPTS; ++attempt) {
+@@ -241,23 +242,59 @@ bool Camera::openAndWarmup(ICameraSession &session) {
+   // Now trigger IR emitter while camera is open
+   if (is_ir_camera) {
+     triggerIrEmitter();
+-    session.sleepMs(linuxcampam::IR_TRIGGER_DELAY_MS);
++    if (settle_ir)
++      session.sleepMs(linuxcampam::IR_TRIGGER_DELAY_MS);
+   }
+ 
+   return true;
+ }
+ 
++// Some emitters stop strobing shortly after the trigger, so use the frames right
++// after it, and trigger again if a burst is not clearly lit.
++cv::Mat Camera::captureIrForVerify(ICameraSession &session) {
++  for (int burst = 0; burst < linuxcampam::IR_VERIFY_BURSTS; ++burst) {
++    if (burst > 0)
++      triggerIrEmitter();
++    cv::Mat skipped;
++    for (int i = 0; i < linuxcampam::IR_VERIFY_SKIP_FRAMES; ++i)
++      session.read(skipped);
++    cv::Mat best = linuxcampam::selectBestLitFrame(
++        [&session](cv::Mat &out) { return session.read(out); },
++        linuxcampam::kDefaultMaxCandidateReads, /*ambient_subtraction=*/false);
++    if (!best.empty())
++      return best;
++  }
++  log_warn("[Camera] No illuminated frame detected for IR camera " + device_path);
++  return cv::Mat();
++}
++
+ cv::Mat Camera::capture() {
+   auto session = createSession();
+-  if (!openAndWarmup(*session)) {
++  if (!openAndWarmup(*session, /*settle_ir=*/false)) {
+     log_error("[Camera] Failed to open " + device_path);
+     return cv::Mat();
+   }
++  if (is_ir_camera)
++    return captureIrForVerify(*session);
+ 
+   cv::Mat frame;
+-  // Discard initial frames for auto-exposure settling
+-  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES; i++)
+-    session->read(frame); // Read and discard
++  // Discard initial frames until auto-exposure settles
++  double previous = 0.0;
++  int steady = 0;
++  bool brighter = false;
++  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES + linuxcampam::RGB_EXTRA_FRAMES; i++) {
++    if (i >= linuxcampam::CAMERA_WARMUP_FRAMES && !brighter)
++      break;
++    if (!session->read(frame) || frame.empty())
++      continue;
++    const double now = linuxcampam::evaluateFrame(frame).mean_brightness;
++    const bool usable = now >= linuxcampam::RGB_STEADY_MIN && now <= linuxcampam::RGB_STEADY_MAX;
++    steady = (usable && std::abs(now - previous) <= now * linuxcampam::RGB_STEADY_CHANGE) ? steady + 1 : 0;
++    if (steady >= linuxcampam::RGB_STEADY_STEPS)
++      return frame.clone();
++    brighter = now > previous * (1.0 + linuxcampam::RGB_STEADY_CHANGE);
++    previous = now;
++  }
+ 
+   session->sleepMs(linuxcampam::CAMERA_WARMUP_DELAY_MS);
+   for (int i = 0; i < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++i) {
+diff --git a/src/service/camera.hpp b/src/service/camera.hpp
+index 4fed9b5..d469eaa 100644
+--- a/src/service/camera.hpp
++++ b/src/service/camera.hpp
+@@ -78,7 +78,8 @@ private:
+   SessionFactory session_factory_;
+ 
+   [[nodiscard]] std::unique_ptr<ICameraSession> createSession() const;
+-  bool openAndWarmup(ICameraSession &session);
++  bool openAndWarmup(ICameraSession &session, bool settle_ir = true);
++  cv::Mat captureIrForVerify(ICameraSession &session);
+   cv::Mat captureSingleOnSession(ICameraSession &session);
+   cv::Mat captureAverageOnSession(ICameraSession &session, int num_frames);
+ };
+diff --git a/tests/test_camera.cpp b/tests/test_camera.cpp
+index 769c894..775aba8 100644
+--- a/tests/test_camera.cpp
++++ b/tests/test_camera.cpp
+@@ -224,3 +224,89 @@ TEST_F(CameraTest, CaptureEnrollmentAutoHdrFallback) {
+   EXPECT_FALSE(result.empty());
+   EXPECT_TRUE(state->recorded_exposures.empty());
+ }
++
++namespace {
++// Plays back one brightness per read, then repeats the last value.
++class ScriptedSession : public ICameraSession {
++public:
++  ScriptedSession(std::vector<double> levels, std::shared_ptr<SessionState> state)
++      : levels_(std::move(levels)), state_(std::move(state)) {}
++  bool open(std::string_view, int) override { return true; }
++  [[nodiscard]] bool isOpened() const override { return true; }
++  [[nodiscard]] bool detectExposureSupport(std::string_view) override { return false; }
++  bool read(cv::Mat &frame) override {
++    const auto i = std::min(static_cast<size_t>(state_->read_count++), levels_.size() - 1);
++    frame = cv::Mat(kMockFrameDim, kMockFrameDim, CV_8UC3, cv::Scalar::all(levels_.at(i)));
++    return true;
++  }
++  bool grab() override { state_->grab_count++; return true; }
++  [[nodiscard]] double getProperty(int) const override { return 0.0; }
++  bool setProperty(int, double) override { return true; }
++  void sleepMs(int) override {}
++
++private:
++  std::vector<double> levels_;
++  std::shared_ptr<SessionState> state_;
++};
++
++std::pair<cv::Mat, int> captureScripted(bool ir, std::vector<double> levels) {
++  auto state = std::make_shared<SessionState>();
++  Camera cam("/dev/video0", ir, "/bin/true", false,
++             [&]() { return std::make_unique<ScriptedSession>(levels, state); });
++  cv::Mat frame = cam.capture();
++  return {frame, state->read_count};
++}
++} // namespace
++
++TEST_F(CameraTest, IrCaptureUsesTheFirstSteadyStrobe) {
++  // Measured on an IdeaPad Pro 5: the first lit frame is brighter, then steady.
++  auto [frame, reads] = captureScripted(true, {27, 0, 25, 0, 23, 0, 22, 0});
++  ASSERT_FALSE(frame.empty());
++  EXPECT_GT(cv::mean(frame)[0], 20);
++  EXPECT_LE(reads, 8);
++}
++
++TEST_F(CameraTest, IrCaptureRetriggersWhenTheEmitterDropsOut) {
++  auto [frame, reads] = captureScripted(true, {12, 0, 15, 0, 7, 0, 1, 1, 1, 1, 24, 0, 22, 0, 21, 0});
++  ASSERT_FALSE(frame.empty());
++  EXPECT_GT(cv::mean(frame)[0], 20);
++}
++
++TEST_F(CameraTest, IrCaptureStillFailsWithoutIllumination) {
++  auto [frame, reads] = captureScripted(true, {1});
++  EXPECT_TRUE(frame.empty());
++  EXPECT_LE(reads, 24);  // bounded, so the color camera still fits in the timeout
++}
++
++TEST_F(CameraTest, RgbCaptureStopsWhenExposureIsSteady) {
++  auto [frame, reads] = captureScripted(false, {90, 100, 104, 105, 105, 105});
++  EXPECT_FALSE(frame.empty());
++  EXPECT_LE(reads, 6);
++}
++
++TEST_F(CameraTest, RgbCaptureWaitsWhileExposureStillMoves) {
++  // A dark room: flat and dark at first, then a slow climb.
++  auto [frame, reads] = captureScripted(false, {5, 5, 5, 4, 10, 21, 34, 46, 53, 57, 58, 58});
++  ASSERT_FALSE(frame.empty());
++  EXPECT_GE(cv::mean(frame)[0], 57);
++}
++
++TEST_F(CameraTest, RgbCaptureWaitsLongerWhileItIsStillGettingBrighter) {
++  // Right after IR, exposure starts low and is still climbing at frame ten.
++  auto [frame, reads] = captureScripted(false, {24, 9, 2, 3, 4, 7, 9, 14, 21, 30, 40, 50, 60, 70, 70, 70});
++  ASSERT_FALSE(frame.empty());
++  EXPECT_GE(cv::mean(frame)[0], 60);
++  EXPECT_LE(reads, 16);  // 10 + 5 extra + the final capture
++}
++
++TEST_F(CameraTest, RgbCaptureDoesNotWaitLongerInTheDark) {
++  auto [frame, reads] = captureScripted(false, {3});
++  EXPECT_FALSE(frame.empty());
++  EXPECT_LE(reads, 11);
++}
++
++TEST_F(CameraTest, RgbCaptureDoesNotTrustAnOverexposedStart) {
++  auto [frame, reads] = captureScripted(false, {240, 240, 240, 240, 190, 150, 120, 118, 118, 118});
++  ASSERT_FALSE(frame.empty());
++  EXPECT_LE(cv::mean(frame)[0], 120);
++}

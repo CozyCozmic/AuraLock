@@ -66,6 +66,25 @@ sudo systemctl restart linuxcampam
 linuxcampam test $USER
 ```
 
+### Faster face unlock (Arch, CachyOS)
+
+`packaging/linuxcampam` builds LinuxCamPAM with a small patch to how it takes pictures. The face matching, its thresholds and the camera policy are not changed.
+
+- **Infrared:** it uses the first steady frames instead of throwing away ten. If the emitter drops out, it is triggered again, up to three bursts in total. No face is compared until there is a lit picture, so this is still one attempt.
+- **Color:** it stops waiting once exposure is steady, and waits up to five frames longer while the picture is still getting brighter. Right after the infrared camera the color picture starts dark, and LinuxCamPAM skips it when it is too dark.
+
+On the IdeaPad Pro 5 16IMH9 in a dim room, infrared capture went from about 1.5 to 0.7 seconds, or 1.2 when the emitter had to be triggered again. Color took 1.3 to 1.7 seconds and was bright enough to be checked in all ten runs. It has only been tested on that laptop.
+
+```bash
+cd packaging/linuxcampam
+makepkg -si
+sudo linuxcampam-download-models   # first install only
+sudo systemctl restart linuxcampam
+linuxcampam test $USER
+```
+
+The service needs about two seconds after a restart before the test can connect. The package does not change your PAM files; the next section covers those. The patch is for LinuxCamPAM commit `e39c47c`, and installing another build of LinuxCamPAM removes it.
+
 ### Let the password go first (KDE Plasma 6.8)
 
 If LinuxCamPAM is set up inside `/etc/pam.d/kde`, every password waits for the camera check to finish. KDE has a separate service for face unlock, `kde-face`. Moving the camera there keeps the two apart.
@@ -113,7 +132,7 @@ Failed face checks do not count toward your account's lockout. LinuxCamPAM has i
 ---
 
 ## Security Statement
-- This program is suspectible to Frame Interception / Spoofing: The Camera Poller processes raw RGB/IR frames via the OpenCV, but as a result physical printouts or high-def photos held up to the camera could theoretically trigger false positives if proper liveness detection isn't enforced. By default when configured with LinuxCamPAM this system will not login a User unless both the IR and RGB camera sensors agree the person is the User, but nonetheless this is an issue.
+- This program is suspectible to Frame Interception / Spoofing: The Camera Poller processes raw RGB/IR frames via the OpenCV, but as a result physical printouts or high-def photos held up to the camera could theoretically trigger false positives if proper liveness detection isn't enforced. By default when configured with LinuxCamPAM the IR camera must always recognize the User. The RGB camera must agree too, unless its picture is too dark, in which case LinuxCamPAM skips it and IR alone decides. Nonetheless this is an issue.
 - Session State Hijacking: AuraLock relies on standard qdbus6 and loginctl signls to lock and unlock. A malicious script could gain access to your user bus and simulate user activity. However because the system does run inside your isolated user-space session context, standard Linux user permission boundaries protect AuraLock from cross-user attacks.
 
 TLDR: DO NOT use AuraLock as your only login system on your computer & please use it at your own risk. 

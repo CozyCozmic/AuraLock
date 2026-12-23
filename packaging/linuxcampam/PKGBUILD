@@ -1,0 +1,42 @@
+# Unofficial Arch/CachyOS build of LinuxCamPAM with AuraLock's capture patch.
+# Upstream: https://github.com/Vladush/LinuxCamPAM (MIT)
+pkgname=linuxcampam
+pkgver=0.9.7.5
+pkgrel=3
+pkgdesc="Face unlock for Linux PAM, with faster capture for the lock screen"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Vladush/LinuxCamPAM"
+license=('MIT')
+depends=('pam' 'opencv' 'hidapi' 'nlohmann-json' 'v4l-utils' 'systemd-libs' 'curl')
+makedepends=('cmake' 'git' 'ninja' 'clang' 'pkgconf')
+optdepends=('linux-enable-ir-emitter: turns on the IR light of laptop IR cameras')
+backup=('etc/linuxcampam/config.ini')
+source=(
+  "git+https://github.com/Vladush/LinuxCamPAM.git#commit=e39c47c05daff3176ec3da29c8d04bea0418c72a"
+  "fast-capture.patch"
+  "linuxcampam-download-models.sh"
+)
+sha256sums=('SKIP'
+  '3e3f7be9fa0bc1aac517db602b213c79521778885e914ef9884e1e640ed673be'
+  '40c76e5ee761171495c29e7f0b625519c1adcb417b4a66746cdb65dbe3fe6dde')
+
+prepare() {
+  cd "$srcdir/LinuxCamPAM"
+  git apply "$srcdir/fast-capture.patch"
+}
+
+build() {
+  cd "$srcdir/LinuxCamPAM"
+  cmake -B build -S . -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
+  cmake --build build -j"$(nproc)"
+}
+
+package() {
+  cd "$srcdir/LinuxCamPAM"
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "$pkgdir/lib/systemd/system/linuxcampam.service" \
+    "$pkgdir/usr/lib/systemd/system/linuxcampam.service"
+  rm -rf "$pkgdir/lib" "$pkgdir/usr/share/pam-configs" # Debian only
+  install -Dm755 "$srcdir/linuxcampam-download-models.sh" \
+    "$pkgdir/usr/bin/linuxcampam-download-models"
+}
