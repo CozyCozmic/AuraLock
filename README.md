@@ -66,6 +66,40 @@ sudo systemctl restart linuxcampam
 linuxcampam test $USER
 ```
 
+### Let the password go first (KDE Plasma 6.8)
+
+If LinuxCamPAM is set up inside `/etc/pam.d/kde`, every password waits for the camera check to finish. KDE has a separate service for face unlock, `kde-face`. Moving the camera there keeps the two apart.
+
+Keep a root shell open (`sudo -s`) until you have tested this, so that you can undo a mistake.
+
+1. Back up both files:
+   ```bash
+   sudo cp /etc/pam.d/kde /etc/linuxcampam/config.ini /root/
+   ```
+2. Create `/etc/pam.d/kde-face`:
+   ```
+   #%PAM-1.0
+   auth        required      pam_linuxcampam.so
+   account     include       system-auth
+   password    required      pam_deny.so
+   session     include       system-auth
+   ```
+   `system-auth` is the name on Arch-based systems. Use the one your own `/etc/pam.d/kde` includes.
+3. Delete the `pam_linuxcampam.so` line from `/etc/pam.d/kde`. Leave the other lines, which check your password.
+4. In `/etc/linuxcampam/config.ini`, add `kde-face` to `confirmation_exempt_services`. Otherwise LinuxCamPAM waits for Enter before it looks:
+   ```ini
+   confirmation_exempt_services = kde-face,kde,kscreenlocker
+   ```
+   If the line already exists, keep its other entries.
+5. Turn on face unlock for your user:
+   ```bash
+   kwriteconfig6 --file kscreenlockerrc --group Authenticators --key Face true
+   ```
+
+Lock the screen and test your password first, then your face. KDE's own lock screen shows a button for each method. Starting the camera by itself, and stopping it when you type, needs a lock screen theme that does so.
+
+Failed face checks do not count toward your account's lockout. LinuxCamPAM has its own limit: after five failures in a row it pauses face unlock for five minutes.
+
 ---
 
 ## Planned Future Roadmap
