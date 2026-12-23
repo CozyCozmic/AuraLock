@@ -18,4 +18,5 @@
 - README steps for an IR camera that never sees your face, with the setting for the IdeaPad Pro 5 16IMH9.
 - Tests: `python3 -m unittest discover -s tests`.
 - README steps for moving the camera to KDE's `kde-face` service, so a password never waits for a face check.
+- A README that covers the whole installation in order, everyday use, troubleshooting, removal, and what each part does.
 - This changelog.
