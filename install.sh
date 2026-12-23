@@ -3,12 +3,12 @@ set -e
 
 echo "=== Installing AuraLock (Zero-Touch Biometric System) ==="
 
-# 1. Check for LinuxCamPAM dependency (optional warning)
+# 1. Check for LinuxCamPAM, which provides the face detection model
 echo "[+] Checking for authentication dependencies..."
 if systemctl list-unit-files | grep -q "linuxcampam" || command -v linuxcampam &> /dev/null; then
     echo "[✓] LinuxCamPAM detected on system."
 else
-    echo "[!] Warning: LinuxCamPAM was not detected. AuraLock will handle wake/lock, but biometric face login requires LinuxCampam."
+    echo "[!] Warning: LinuxCamPAM was not detected. AuraLock needs its face detection model. Without it, the screen locks every time you are idle and does not wake when you return. See step 1 in README.md."
 fi
 
 # 2. Create local bin and systemd user directories

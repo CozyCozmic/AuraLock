@@ -8,6 +8,7 @@
 - The scripts and services no longer contain a hardcoded home folder.
 - `install.sh` restarts the services, so an update takes effect at once, and removes the old service links.
 - The clone URL in the README works.
+- `install.sh` says that LinuxCamPAM is required. Before, it said that locking and waking work without it.
 - The README's security statement now says that LinuxCamPAM skips the RGB camera when its picture is too dark, so IR alone can unlock.
 
 ### Added
