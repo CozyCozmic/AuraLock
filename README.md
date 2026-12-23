@@ -68,22 +68,24 @@ linuxcampam test $USER
 
 ### Faster face unlock (Arch, CachyOS)
 
-`packaging/linuxcampam` builds LinuxCamPAM with a small patch to how it takes pictures. The face matching, its thresholds and the camera policy are not changed.
+`packaging/linuxcampam` is LinuxCamPAM's own [Arch recipe](https://github.com/Vladush/LinuxCamPAM#arch-linux-build-community-add-on) with one added patch. The patch changes when and how pictures are taken. The face matching, its thresholds and the camera policy stay the same.
 
 - **Infrared:** it uses the first steady frames instead of throwing away ten. If the emitter drops out, it is triggered again, up to three bursts in total. No face is compared until there is a lit picture, so this is still one attempt.
 - **Color:** it stops waiting once exposure is steady, and waits up to five frames longer while the picture is still getting brighter. Right after the infrared camera the color picture starts dark, and LinuxCamPAM skips it when it is too dark.
+- **Privacy shutter:** if the camera reports a closed shutter, the check stops after the first frames and your password is asked for. This does not count as a failed attempt. The camera has to start for a moment, because some cameras report the shutter only while they run.
+- **Time limit:** the default is 5 seconds instead of 3. With three infrared bursts, the old limit could reject a face that had already matched.
 
-On the IdeaPad Pro 5 16IMH9 in a dim room, infrared capture went from about 1.5 to 0.7 seconds, or 1.2 when the emitter had to be triggered again. Color took 1.3 to 1.7 seconds and was bright enough to be checked in all ten runs. It has only been tested on that laptop.
+On the IdeaPad Pro 5 16IMH9 in a dim room, infrared capture went from about 1.5 to 0.7 seconds, and a whole unlock took 2.0 to 2.7. Color was still too dark in three of four unlocks, so infrared alone decided those. It has only been tested on that laptop.
 
 ```bash
+sudo cp -a /etc/linuxcampam/config.ini /root/linuxcampam-config.bak   # if you have one
 cd packaging/linuxcampam
-makepkg -si
-sudo linuxcampam-download-models   # first install only
-sudo systemctl restart linuxcampam
+makepkg -s
+sudo pacman -U linuxcampam-*.pkg.tar.zst
 linuxcampam test $USER
 ```
 
-The service needs about two seconds after a restart before the test can connect. The package does not change your PAM files; the next section covers those. The patch is for LinuxCamPAM commit `e39c47c`, and installing another build of LinuxCamPAM removes it.
+The build compiles its own OpenCV, so it takes a few minutes, and a system OpenCV update cannot break face unlock. If pacman says the model files already exist, an older setup downloaded them; add `--overwrite '/usr/share/linuxcampam/models/*'`. The package does not change your PAM files; the next sections cover those. The official `linuxcampam-git` package does not have the patch.
 
 ### Let the password go first (KDE Plasma 6.8)
 
@@ -118,6 +120,16 @@ Keep a root shell open (`sudo -s`) until you have tested this, so that you can u
 Lock the screen and test your password first, then your face. KDE's own lock screen shows a button for each method. Starting the camera by itself, and stopping it when you type, needs a lock screen theme that does so.
 
 Failed face checks do not count toward your account's lockout. LinuxCamPAM has its own limit: after five failures in a row it pauses face unlock for five minutes.
+
+### Face or password in sudo
+
+LinuxCamPAM can ask first: press Enter to use your face, or type your password and the camera stays off. This needs `sudo` to be **missing** from `confirmation_exempt_services` in `/etc/linuxcampam/config.ini`. If it is listed there, the camera runs before the password prompt, and `sudo` drops what you type in the meantime. The rest of your password then counts as a wrong one, and three of those lock your account for a while.
+
+Keep a root shell open (`sudo -s`) while you change this. The first `auth` line of `/etc/pam.d/sudo` should be:
+
+```
+auth        [success=done default=ignore] pam_linuxcampam.so
+```
 
 ---
 

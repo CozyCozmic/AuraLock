@@ -1,11 +1,62 @@
+diff --git a/config/config.ini b/config/config.ini
+index 4ece363..b661c41 100644
+--- a/config/config.ini
++++ b/config/config.ini
+@@ -35,7 +35,7 @@ detection_threshold = 0.9
+ 
+ ; Timeout in milliseconds to wait for a successful match.
+ ; Deadline includes model loading, capture, and inference. Valid range: 1-60000 ms.
+-; timeout_ms = 3000
++; timeout_ms = 5000
+ 
+ ; Authentication Policy:
+ ; - adaptive: Smart logic (e.g., IR required if available, optional RGB)
+diff --git a/docs/CONFIGURATION.md b/docs/CONFIGURATION.md
+index 4edbb0c..bb56103 100644
+--- a/docs/CONFIGURATION.md
++++ b/docs/CONFIGURATION.md
+@@ -59,7 +59,7 @@ Control how cameras behave and set recognition thresholds in the `[Auth]` sectio
+ policy = adaptive
+ threshold = 0.363           ; Similarity threshold (higher = stricter). Default ~0.36-0.4.
+ detection_threshold = 0.9   ; Face detection confidence (0.0-1.0).
+-timeout_ms = 3000           ; Verification deadline (1-60000 milliseconds).
++timeout_ms = 5000           ; Verification deadline (1-60000 milliseconds).
+ max_embeddings = 5          ; Max face profiles per user (0 = unlimited).
+ ```
+ 
+diff --git a/docs/man/linuxcampam.conf.5.md b/docs/man/linuxcampam.conf.5.md
+index 303a3f2..127b2ed 100644
+--- a/docs/man/linuxcampam.conf.5.md
++++ b/docs/man/linuxcampam.conf.5.md
+@@ -46,7 +46,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
+ 
+ **timeout_ms** = *INT*
+ :   Verification deadline in milliseconds, including model loading, capture, and inference.
+-    Valid range: `1` to `60000`; default: `3000`.
++    Valid range: `1` to `60000`; default: `5000`.
+     The daemon terminates a timed-out verification worker and its IR helper processes.
+     PAM waits for this deadline plus a short IPC allowance.
+ 
 diff --git a/include/constants.hpp b/include/constants.hpp
-index b360de7..72c3cbe 100644
+index b360de7..b96ce7f 100644
 --- a/include/constants.hpp
 +++ b/include/constants.hpp
-@@ -34,6 +34,17 @@ inline constexpr int MAX_AVERAGE_FRAMES = 15;
+@@ -21,7 +21,7 @@ inline constexpr int SECURE_FILE_MODE = 0600;
+ inline constexpr double RGB_CHANNELS = 3.0;
+ inline constexpr uid_t DEFAULT_MIN_UID = 1000;
+ 
+-inline constexpr int DEFAULT_AUTH_TIMEOUT_MS = 3000;
++inline constexpr int DEFAULT_AUTH_TIMEOUT_MS = 5000; // two cameras, with IR retriggers
+ inline constexpr int MAX_AUTH_TIMEOUT_MS = 60000;
+ inline constexpr int AUTH_IPC_MARGIN_MS = 4000;
+ 
+@@ -34,6 +34,20 @@ inline constexpr int MAX_AVERAGE_FRAMES = 15;
  inline constexpr int IR_TRIGGER_DELAY_MS = 200;
  inline constexpr int CAPTURE_RETRY_DELAY_S = 1;
  
++// Shared by the daemon and the PAM module.
++inline constexpr const char *REASON_COVERED = "Camera covered";
++
 +// Verification capture. IR needs no exposure settling, only a steady strobe.
 +inline constexpr int IR_VERIFY_SKIP_FRAMES = 2;   // the first lit frame is brighter
 +inline constexpr int IR_VERIFY_BURSTS = 3;
@@ -20,8 +71,95 @@ index b360de7..72c3cbe 100644
  // HDR Constants
  inline constexpr int HDR_EXPOSURE_1 = 50;
  inline constexpr int HDR_EXPOSURE_2 = 150;
+diff --git a/src/pam/pam_linuxcampam.cpp b/src/pam/pam_linuxcampam.cpp
+index 1eae584..6294e7b 100644
+--- a/src/pam/pam_linuxcampam.cpp
++++ b/src/pam/pam_linuxcampam.cpp
+@@ -282,6 +282,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
+       } else {
+         syslog(LOG_NOTICE, "Authentication failed for user: %s (Response: %s)",
+                user, resp.c_str());
++        if (resp.find(linuxcampam::REASON_COVERED) != std::string::npos)
++          pam_info(pamh, "%s", "The camera is covered.");
+       }
+     } else {
+       syslog(LOG_ERR, "Failed to read response from service");
+diff --git a/src/service/auth_engine.cpp b/src/service/auth_engine.cpp
+index 4dd2e29..f63a224 100644
+--- a/src/service/auth_engine.cpp
++++ b/src/service/auth_engine.cpp
+@@ -458,6 +458,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
+   int failures = 0;
+   int mandatory_failures = 0;
+   bool any_no_face = false;
++  bool any_covered = false;
+   float overall_best_score = 0.0f;
+ 
+   log_info("Verifying user " + std::string(username) + " with policy " +
+@@ -486,8 +487,15 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
+     }
+ 
+     if (frame.empty()) {
++      const bool covered = ac.cam && ac.cam->isCovered();
++      any_covered = any_covered || covered;
+       if (callback)
+-        callback(id, frame, false, 0.0f, "Capture failed");
++        callback(id, frame, false, 0.0f, covered ? linuxcampam::REASON_COVERED : "Capture failed");
++      if (covered && (config.policy == Configuration::AuthPolicy::STRICT_ALL ||
++                      (config.policy == Configuration::AuthPolicy::ADAPTIVE && ac.config.mandatory))) {
++        result.reason = linuxcampam::REASON_COVERED;
++        return result;
++      }
+ 
+       if (config.policy == Configuration::AuthPolicy::STRICT_ALL) {
+         result.reason = "Camera " + id + " failed to capture";
+@@ -612,7 +620,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
+ 
+   if (participants == 0) {
+     log_warn("No cameras verified (all failed or skipped).");
+-    result.reason = "No cameras participated";
++    result.reason = any_covered ? linuxcampam::REASON_COVERED : "No cameras participated";
+     return result;
+   }
+ 
+@@ -648,7 +656,11 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
+ }
+ 
+ bool AuthEngine::verifyUser(std::string_view username) {
+-  return verifyAndLog(username, false).success;
++  return verify(username).success;
++}
++
++AuthResult AuthEngine::verify(std::string_view username) {
++  return verifyAndLog(username, false);
+ }
+ 
+ AuthResult AuthEngine::verifyUserWithDetails(std::string_view username) {
+@@ -677,7 +689,9 @@ AuthResult AuthEngine::verifyAndLog(std::string_view username, bool diagnostic)
+     });
+   }
+   // Kept in the supervisor: killing/restarting a timed-out worker cannot reset lockout.
+-  recordAuthAttempt(username, result.success);
++  // A closed shutter is not an attempt, so it does not count toward the lockout.
++  if (result.success || result.reason != linuxcampam::REASON_COVERED)
++    recordAuthAttempt(username, result.success);
+   return result;
+ }
+ 
+diff --git a/src/service/auth_engine.hpp b/src/service/auth_engine.hpp
+index 4613553..39d52ae 100644
+--- a/src/service/auth_engine.hpp
++++ b/src/service/auth_engine.hpp
+@@ -54,6 +54,7 @@ public:
+ 
+   // Operations
+   [[nodiscard]] bool verifyUser(std::string_view username);
++  [[nodiscard]] AuthResult verify(std::string_view username); // with the reason
+   [[nodiscard]] AuthResult verifyUserWithDetails(std::string_view username);
+   [[nodiscard]] std::pair<bool, std::string>
+   enrollUser(std::string_view username);
 diff --git a/src/service/camera.cpp b/src/service/camera.cpp
-index 6cfa35a..68e3f2b 100644
+index 6cfa35a..29c0a39 100644
 --- a/src/service/camera.cpp
 +++ b/src/service/camera.cpp
 @@ -5,6 +5,7 @@
@@ -32,7 +170,37 @@ index 6cfa35a..68e3f2b 100644
  #include <fcntl.h>
  #include <filesystem>
  #include <linux/videodev2.h>
-@@ -210,7 +211,7 @@ std::unique_ptr<ICameraSession> Camera::createSession() const {
+@@ -121,8 +122,19 @@ constexpr int kMsPerSecond = 1000;
+ 
+ class DefaultCameraSession : public ICameraSession {
+ public:
+-  bool open(std::string_view, int dev_id) override {
+-    return cap_.open(dev_id, cv::CAP_V4L2);
++  bool open(std::string_view path, int dev_id) override {
++    if (!cap_.open(dev_id, cv::CAP_V4L2))
++      return false;
++    control_ = FileDescriptor(::open(std::string(path).c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
++    return true;
++  }
++
++  // A camera without this control counts as open.
++  bool shutterClosed() override {
++    struct v4l2_control control = {};
++    control.id = V4L2_CID_PRIVACY;
++    return control_.isValid() && ioctl(control_.get(), VIDIOC_G_CTRL, &control) == 0 &&
++           control.value != 0;
+   }
+ 
+   [[nodiscard]] bool isOpened() const override {
+@@ -171,6 +183,7 @@ public:
+   }
+ 
+ private:
++  FileDescriptor control_;
+   cv::VideoCapture cap_;
+ };
+ } // namespace
+@@ -210,7 +223,7 @@ std::unique_ptr<ICameraSession> Camera::createSession() const {
    return std::make_unique<DefaultCameraSession>();
  }
  
@@ -41,7 +209,7 @@ index 6cfa35a..68e3f2b 100644
    // Open camera FIRST, then trigger IR emitter
    // IR state resets when camera device is released, so we must keep it open
    for (int attempt = 0; attempt < linuxcampam::CAPTURE_RETRY_ATTEMPTS; ++attempt) {
-@@ -241,23 +242,59 @@ bool Camera::openAndWarmup(ICameraSession &session) {
+@@ -241,23 +254,70 @@ bool Camera::openAndWarmup(ICameraSession &session) {
    // Now trigger IR emitter while camera is open
    if (is_ir_camera) {
      triggerIrEmitter();
@@ -62,17 +230,23 @@ index 6cfa35a..68e3f2b 100644
 +    cv::Mat skipped;
 +    for (int i = 0; i < linuxcampam::IR_VERIFY_SKIP_FRAMES; ++i)
 +      session.read(skipped);
++    if (session.shutterClosed()) {
++      covered_ = true;
++      return cv::Mat();
++    }
 +    cv::Mat best = linuxcampam::selectBestLitFrame(
 +        [&session](cv::Mat &out) { return session.read(out); },
 +        linuxcampam::kDefaultMaxCandidateReads, /*ambient_subtraction=*/false);
 +    if (!best.empty())
 +      return best;
 +  }
++  covered_ = session.shutterClosed();
 +  log_warn("[Camera] No illuminated frame detected for IR camera " + device_path);
 +  return cv::Mat();
 +}
 +
  cv::Mat Camera::capture() {
++  covered_ = false;
    auto session = createSession();
 -  if (!openAndWarmup(*session)) {
 +  if (!openAndWarmup(*session, /*settle_ir=*/false)) {
@@ -93,7 +267,12 @@ index 6cfa35a..68e3f2b 100644
 +  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES + linuxcampam::RGB_EXTRA_FRAMES; i++) {
 +    if (i >= linuxcampam::CAMERA_WARMUP_FRAMES && !brighter)
 +      break;
-+    if (!session->read(frame) || frame.empty())
++    const bool got_frame = session->read(frame) && !frame.empty();
++    if (session->shutterClosed()) {
++      covered_ = true;
++      return cv::Mat();
++    }
++    if (!got_frame)
 +      continue;
 +    const double now = linuxcampam::evaluateFrame(frame).mean_brightness;
 +    const bool usable = now >= linuxcampam::RGB_STEADY_MIN && now <= linuxcampam::RGB_STEADY_MAX;
@@ -107,10 +286,31 @@ index 6cfa35a..68e3f2b 100644
    session->sleepMs(linuxcampam::CAMERA_WARMUP_DELAY_MS);
    for (int i = 0; i < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++i) {
 diff --git a/src/service/camera.hpp b/src/service/camera.hpp
-index 4fed9b5..d469eaa 100644
+index 4fed9b5..4ff30cc 100644
 --- a/src/service/camera.hpp
 +++ b/src/service/camera.hpp
-@@ -78,7 +78,8 @@ private:
+@@ -24,6 +24,8 @@ public:
+   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+   virtual bool setProperty(int prop_id, double value) = 0;
+   virtual void sleepMs(int ms) = 0;
++  // Some cameras report the shutter only while streaming, so ask after a read.
++  virtual bool shutterClosed() { return false; }
+ };
+ 
+ class Camera : public ICamera {
+@@ -43,6 +45,7 @@ public:
+   Camera &operator=(Camera &&) = delete;
+ 
+   void triggerIrEmitter() override;
++  [[nodiscard]] bool isCovered() const override { return covered_; }
+ 
+   // Standard capture (for verification - fast)
+   [[nodiscard]] cv::Mat capture() override;
+@@ -75,10 +78,12 @@ private:
+   bool is_ir_camera = false;
+   bool supports_manual_exposure_ = false;
+   bool ambient_subtraction_ = false;
++  bool covered_ = false;
    SessionFactory session_factory_;
  
    [[nodiscard]] std::unique_ptr<ICameraSession> createSession() const;
@@ -120,11 +320,135 @@ index 4fed9b5..d469eaa 100644
    cv::Mat captureSingleOnSession(ICameraSession &session);
    cv::Mat captureAverageOnSession(ICameraSession &session, int num_frames);
  };
+diff --git a/src/service/icamera.hpp b/src/service/icamera.hpp
+index a763d19..eb2ff2d 100644
+--- a/src/service/icamera.hpp
++++ b/src/service/icamera.hpp
+@@ -17,6 +17,9 @@ public:
+ 
+   virtual void triggerIrEmitter() = 0;
+ 
++  // True only if the camera reported a closed privacy shutter during the last capture().
++  [[nodiscard]] virtual bool isCovered() const { return false; }
++
+   // Standard capture (for verification - fast)
+   [[nodiscard]] virtual cv::Mat capture() = 0;
+ 
+diff --git a/src/service/main.cpp b/src/service/main.cpp
+index 29db9fe..e044c23 100644
+--- a/src/service/main.cpp
++++ b/src/service/main.cpp
+@@ -105,8 +105,10 @@ void handle_client(int fd, AuthEngine &engine) {
+         break;
+       }
+ 
+-      bool success = engine.verifyUser(req.args.front());
+-      response = success ? "AUTH_SUCCESS" : "AUTH_FAIL";
++      const AuthResult result = engine.verify(req.args.front());
++      response = result.success ? "AUTH_SUCCESS" : "AUTH_FAIL";
++      if (!result.success && result.reason == linuxcampam::REASON_COVERED)
++        response += std::string(": ") + linuxcampam::REASON_COVERED;
+       break;
+     }
+     case Command::ADD_USER: {
+@@ -323,7 +325,7 @@ static int verification_worker(const char *config_path, std::string_view supervi
+       AuthResult result;
+       // The supervisor also tracks failures, so a restart cannot reset lockout.
+       if (diagnostic) result = engine.verifyUserWithDetails(user);
+-      else { result.success = engine.verifyUser(user); }
++      else result = engine.verify(user);
+       json response = {{"success", result.success}, {"reason", result.reason}, {"score", result.best_score}};
+       if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, response.dump(), kClientIpcTimeoutMs)) return 0;
+     } catch (const std::exception &error) {
+diff --git a/tests/pam_it/test_kde_flow.cpp b/tests/pam_it/test_kde_flow.cpp
+index a0fc6e6..2bf5526 100644
+--- a/tests/pam_it/test_kde_flow.cpp
++++ b/tests/pam_it/test_kde_flow.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <gtest/gtest.h>
+ #include <security/pam_appl.h>
+ #include "../../src/common/ipc_protocol.hpp"
+@@ -24,12 +25,15 @@ struct ScriptedConversation {
+   std::vector<std::string> responses;
+   size_t index = 0;
+   int prompts = 0;
++  std::vector<std::string> infos = {};
+ 
+   static int conv(int num_msg, const struct pam_message **msg,
+                   struct pam_response **resp, void *appdata_ptr) {
+     auto *self = static_cast<ScriptedConversation *>(appdata_ptr);
+     auto *responses = static_cast<struct pam_response *>(calloc(num_msg, sizeof(struct pam_response))); // NOLINT
+     for (int i = 0; i < num_msg; ++i) {
++      if (msg[i]->msg_style == PAM_TEXT_INFO)
++        self->infos.emplace_back(msg[i]->msg);
+       if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF || msg[i]->msg_style == PAM_PROMPT_ECHO_ON) {
+         self->prompts++;
+         if (self->index < self->responses.size()) {
+@@ -210,6 +214,16 @@ TEST_F(PamIntegrationTest, FaceFailFallsBackToPassword) {
+   EXPECT_EQ(last_kwallet_env, "password");
+ }
+ 
++TEST_F(PamIntegrationTest, CoveredCameraFallsBackToPassword) {
++  write_config("single_enter");
++  FakeDaemon d;
++  d.set_response("AUTH_FAIL: Camera covered");
++  ScriptedConversation c{{"", "secret"}};
++  EXPECT_EQ(run_pam(c), PAM_SUCCESS);
++  EXPECT_NE(std::find(c.infos.begin(), c.infos.end(), "The camera is covered."),
++            c.infos.end());
++}
++
+ TEST_F(PamIntegrationTest, CancelledConfirmation) {
+   write_config("single_enter");
+   FakeDaemon d;
+diff --git a/tests/test_auth_logic.cpp b/tests/test_auth_logic.cpp
+index 1226ce5..84061c9 100644
+--- a/tests/test_auth_logic.cpp
++++ b/tests/test_auth_logic.cpp
+@@ -199,6 +199,37 @@ TEST_F(AuthEngineTest, RateLimitingLockout) {
+   EXPECT_THAT(lockoutRes.reason, ::testing::HasSubstr("locked"));
+ }
+ 
++namespace {
++// Reports a closed shutter while capturing, and returns no picture.
++class ShutterCamera : public NiceMock<MockCamera> {
++public:
++  explicit ShutterCamera(const bool &covered) : covered_(covered) {}
++  bool isCovered() const override { return covered_; }
++private:
++  const bool &covered_;
++};
++} // namespace
++
++TEST_F(AuthEngineTest, CoveredCameraIsNotAnAttempt) {
++  bool covered = true;
++  ASSERT_TRUE(auth_engine->init("test_auth_config.ini"));
++  clearActiveCameras(*auth_engine);
++  setPolicy(*auth_engine, Configuration::AuthPolicy::ADAPTIVE);
++  Configuration::CameraDefinition ir;
++  ir.id = "ir"; ir.type = "ir"; ir.mandatory = true;
++  addActiveCamera(*auth_engine, std::make_unique<ShutterCamera>(covered), ir);
++  writeUserWithEmbedding("covered_user", "default");
++  for (int i = 0; i < 5; ++i) { // the lockout is three
++    const AuthResult res = auth_engine->verify("covered_user");
++    EXPECT_FALSE(res.success);
++    EXPECT_EQ(res.reason, linuxcampam::REASON_COVERED);
++  }
++  EXPECT_FALSE(isUserLockedOut(*auth_engine, "covered_user"));
++  covered = false; // an empty picture with the shutter open is still a miss
++  for (int i = 0; i < 3; ++i) EXPECT_FALSE(auth_engine->verifyUser("covered_user"));
++  EXPECT_TRUE(isUserLockedOut(*auth_engine, "covered_user"));
++}
++
+ TEST_F(AuthEngineTest, HandlesEmptyFramesGracefully) {
+   auth_engine->setCameraFactory([&](const Configuration::CameraDefinition &) {
+     auto mock = std::make_unique<NiceMock<MockCamera>>();
 diff --git a/tests/test_camera.cpp b/tests/test_camera.cpp
-index 769c894..775aba8 100644
+index 769c894..f288df9 100644
 --- a/tests/test_camera.cpp
 +++ b/tests/test_camera.cpp
-@@ -224,3 +224,89 @@ TEST_F(CameraTest, CaptureEnrollmentAutoHdrFallback) {
+@@ -224,3 +224,119 @@ TEST_F(CameraTest, CaptureEnrollmentAutoHdrFallback) {
    EXPECT_FALSE(result.empty());
    EXPECT_TRUE(state->recorded_exposures.empty());
  }
@@ -161,6 +485,36 @@ index 769c894..775aba8 100644
 +  return {frame, state->read_count};
 +}
 +} // namespace
++
++namespace {
++// Like the IdeaPad Pro 5: the shutter is reported only once frames arrive.
++class ShutterSession : public ScriptedSession {
++public:
++  using ScriptedSession::ScriptedSession;
++  bool read(cv::Mat &frame) override { streaming_ = true; return ScriptedSession::read(frame); }
++  bool shutterClosed() override { return streaming_; }
++private:
++  bool streaming_ = false;
++};
++} // namespace
++
++TEST_F(CameraTest, ClosedShutterStopsTheCaptureEarly) {
++  for (const bool ir : {true, false}) {
++    auto state = std::make_shared<SessionState>();
++    Camera cam("/dev/video0", ir, "/bin/true", false, [&]() {
++      return std::make_unique<ShutterSession>(std::vector<double>{1}, state);
++    });
++    EXPECT_FALSE(cam.isCovered());
++    EXPECT_TRUE(cam.capture().empty());
++    EXPECT_TRUE(cam.isCovered());
++    EXPECT_LE(state->read_count, 2);
++    cam.setSessionFactory([&]() {
++      return std::make_unique<ScriptedSession>(std::vector<double>{27, 0, 25, 0, 23, 0, 22, 0}, state);
++    });
++    (void)cam.capture();
++    EXPECT_FALSE(cam.isCovered()); // reopened
++  }
++}
 +
 +TEST_F(CameraTest, IrCaptureUsesTheFirstSteadyStrobe) {
 +  // Measured on an IdeaPad Pro 5: the first lit frame is brighter, then steady.

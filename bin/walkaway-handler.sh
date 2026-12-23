@@ -16,6 +16,12 @@ fi
 "$(dirname "$0")/check-presence.py"
 EXIT_CODE=$?
 
+# Exit 3: the camera's privacy shutter is closed, so it cannot tell whether you left
+if [ $EXIT_CODE -eq 3 ]; then
+    echo "Privacy shutter closed, not locking"
+    exit 0
+fi
+
 # If face is missing (Exit 1), lock and drop display into DPMS sleep
 if [ $EXIT_CODE -ne 0 ]; then
     loginctl lock-session
